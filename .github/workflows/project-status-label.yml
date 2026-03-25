@@ -1,0 +1,78 @@
+name: Sync project status to labels
+
+on:
+  projects_v2_item:
+    types: [edited]
+
+jobs:
+  label-on-status-change:
+    runs-on: ubuntu-latest
+    if: github.event.changes.field_value.field_type == 'single_select'
+    steps:
+      - name: Get issue number from project item
+        id: get-issue
+        env:
+          GH_TOKEN: ${{ secrets.PROJECT_PAT }}
+          CONTENT_NODE_ID: ${{ github.event.projects_v2_item.content_node_id }}
+          CONTENT_TYPE: ${{ github.event.projects_v2_item.content_type }}
+        run: |
+          if [ "$CONTENT_TYPE" != "Issue" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          ISSUE_NUMBER=$(gh api graphql -f query='
+            query($id: ID!) {
+              node(id: $id) {
+                ... on Issue {
+                  number
+                  repository {
+                    name
+                    owner { login }
+                  }
+                }
+              }
+            }
+          ' -f id="$CONTENT_NODE_ID" --jq '.data.node.number')
+
+          REPO_NAME=$(gh api graphql -f query='
+            query($id: ID!) {
+              node(id: $id) {
+                ... on Issue {
+                  repository {
+                    nameWithOwner
+                  }
+                }
+              }
+            }
+          ' -f id="$CONTENT_NODE_ID" --jq '.data.node.repository.nameWithOwner')
+
+          echo "issue_number=$ISSUE_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "repo=$REPO_NAME" >> "$GITHUB_OUTPUT"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Sync status labels
+        if: steps.get-issue.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.PROJECT_PAT }}
+          ISSUE_NUMBER: ${{ steps.get-issue.outputs.issue_number }}
+          REPO: ${{ steps.get-issue.outputs.repo }}
+          NEW_STATUS: ${{ github.event.changes.field_value.to.name }}
+        run: |
+          ALL_LABELS=("in progress" "in review" "done")
+
+          case "$NEW_STATUS" in
+            "In Progress") TARGET_LABEL="in progress" ;;
+            "In Review")   TARGET_LABEL="in review" ;;
+            "Done")        TARGET_LABEL="done" ;;
+            *)             TARGET_LABEL="" ;;
+          esac
+
+          for label in "${ALL_LABELS[@]}"; do
+            gh issue edit "$ISSUE_NUMBER" --repo "$REPO" --remove-label "$label" 2>/dev/null || true
+          done
+
+          if [ -n "$TARGET_LABEL" ]; then
+            echo "Adding '$TARGET_LABEL' label to $REPO#$ISSUE_NUMBER"
+            gh issue edit "$ISSUE_NUMBER" --repo "$REPO" --add-label "$TARGET_LABEL"
+          fi
